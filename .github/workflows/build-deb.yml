@@ -1,0 +1,131 @@
+name: Build RYD deb
+run-name: Build RYD deb (${{ inputs.source_ref }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: '빌드할 브랜치·태그·커밋 (최신: main / 이전 1.14.2: 234c638bc28db088cb2e7cef428ab7baff60c5cf)'
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build rootless deb
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      THEOS: ${{ github.workspace }}/theos
+    steps:
+      - name: Checkout selected source
+        uses: actions/checkout@v6.0.3
+        with:
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+
+      - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew install --quiet make ldid dpkg
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Install Theos and headers
+        run: |
+          git clone --quiet --depth=1 --recurse-submodules https://github.com/roothide/theos.git "$THEOS"
+          # Keep the Logos version used by the IPA builder (%orig compatibility).
+          git -C "$THEOS/vendor/logos" fetch --quiet --depth=1 origin a62370066a97e36d59b200a9fa10c5091f5e8972
+          git -C "$THEOS/vendor/logos" checkout --quiet a62370066a97e36d59b200a9fa10c5091f5e8972
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouTubeHeader.git "$THEOS/include/YouTubeHeader"
+          git clone --quiet --depth=1 https://github.com/PoomSmart/PSHeader.git "$THEOS/include/PSHeader"
+
+      - name: Restore iOS SDK
+        id: sdk
+        uses: actions/cache@v5.0.5
+        with:
+          path: ${{ env.THEOS }}/sdks/iPhoneOS18.6.sdk
+          key: ryd-sdk18.6-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install iOS SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          sdk_source="$RUNNER_TEMP/ryd-sdk-source"
+          git clone --quiet --depth=1 --no-checkout --filter=tree:0 https://github.com/Tonwalter888/iOS-SDKs.git "$sdk_source"
+          git -C "$sdk_source" sparse-checkout set --no-cone iPhoneOS18.6.sdk
+          git -C "$sdk_source" checkout --quiet
+          mv "$sdk_source/iPhoneOS18.6.sdk" "$THEOS/sdks/"
+          find "$THEOS/sdks/iPhoneOS18.6.sdk" -iname '*.framework' -type d | while IFS= read -r framework; do
+            name=$(basename "$framework" .framework)
+            if [ ! -e "$framework/$name" ] && [ -e "$framework/$name.tbd" ]; then
+              ln -s "$name.tbd" "$framework/$name"
+            fi
+          done
+
+      - name: Build deb
+        run: make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+      - name: Verify package and record source
+        id: package
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          shopt -s nullglob
+          packages=(packages/*.deb)
+          if [ "${#packages[@]}" -ne 1 ]; then
+            echo 'Expected exactly one built deb.' >&2
+            exit 1
+          fi
+          deb="${packages[0]}"
+          test "$(dpkg-deb -f "$deb" Package)" = weeb.lillie.youtubedislikesreturn
+          test "$(dpkg-deb -f "$deb" Architecture)" = iphoneos-arm64
+          version=$(dpkg-deb -f "$deb" Version)
+          sha=$(git rev-parse HEAD)
+          mkdir -p dist
+          cp "$deb" dist/
+          {
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Requested source: $SOURCE_REF"
+            echo "Source commit: $sha"
+            echo "Package version: $version"
+            echo 'Package scheme: rootless'
+            echo 'iOS SDK: 18.6'
+            echo "Theos: $(git -C "$THEOS" rev-parse HEAD)"
+            echo "Logos: $(git -C "$THEOS/vendor/logos" rev-parse HEAD)"
+            echo "YouTubeHeader: $(git -C "$THEOS/include/YouTubeHeader" rev-parse HEAD)"
+            echo "PSHeader: $(git -C "$THEOS/include/PSHeader" rev-parse HEAD)"
+            shasum -a 256 "dist/$(basename "$deb")"
+          } > dist/build-source.txt
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Upload deb artifact
+        id: artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: RYD-${{ steps.package.outputs.version }}-${{ steps.package.outputs.sha }}-rootless
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Write summary
+        env:
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+          SOURCE_SHA: ${{ steps.package.outputs.sha }}
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: |
+          {
+            echo '## RYD deb 빌드 완료'
+            echo
+            echo "- 버전: $PACKAGE_VERSION"
+            echo "- 빌드 소스: [$SOURCE_SHA](https://github.com/$GITHUB_REPOSITORY/commit/$SOURCE_SHA)"
+            echo "- [deb와 빌드 정보 다운로드]($ARTIFACT_URL)"
+            echo
+            echo '아티팩트 ZIP을 풀면 rootless .deb와 소스 커밋·SHA-256이 기록된 build-source.txt가 있습니다.'
+            echo '이 작업은 deb를 만들며, IPA 빌드 저장소의 RYD 선택이나 주입 소스는 변경하지 않습니다.'
+          } >> "$GITHUB_STEP_SUMMARY"
